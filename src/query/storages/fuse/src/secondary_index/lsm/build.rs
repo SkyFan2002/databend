@@ -27,6 +27,8 @@ use databend_common_catalog::table::Table;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::Column;
+use databend_common_expression::ColumnBuilder;
 use databend_common_expression::ColumnId;
 use databend_common_expression::Scalar;
 use databend_common_expression::types::DataType;
@@ -49,7 +51,6 @@ use serde::Serialize;
 use super::bulk::BulkLoad;
 use super::bulk::BulkOutput;
 use super::codec::Key;
-use super::codec::MAX_KEY;
 use super::codec::encode_into;
 use super::compaction::Merge;
 use super::manifest::Run;
@@ -166,6 +167,7 @@ pub struct IndexTaskResult {
 }
 
 /// One base block, compacted into contiguous bytes and offsets.
+#[derive(Debug)]
 pub(super) struct Keys {
     pub seq: u64,
     pub bytes: Vec<u8>,
@@ -281,10 +283,34 @@ pub(super) async fn scan(
     column_id: u32,
     block: IndexBlock,
 ) -> Result<Keys> {
+    let seq = block.seq;
+    let col = read_column(ctx, base, column_id, block).await?;
+    Keys::from_column(seq, &col)
+}
+
+impl Keys {
+    pub(super) fn from_column(seq: u64, col: &Column) -> Result<Self> {
+        let mut raw_bytes = Vec::with_capacity(col.memory_size(false).min(64 << 20));
+        let mut raw_offsets = Vec::with_capacity(col.len() + 1);
+        raw_offsets.push(0);
+        for value in col.iter() {
+            encode_into(value, &mut raw_bytes)?;
+            raw_offsets.push(u32::try_from(raw_bytes.len())?);
+        }
+        Self::pack_flat(seq, &raw_bytes, &raw_offsets)
+    }
+}
+
+pub(super) async fn read_column(
+    ctx: Arc<dyn TableContext>,
+    base: &FuseTable,
+    column_id: u32,
+    block: IndexBlock,
+) -> Result<Column> {
     let schema = base.schema();
     let field = schema.field_of_column_id(column_id)?;
     let meta = block.meta;
-    let packed = if meta.column_chunk(&column_id).is_none() {
+    if meta.column_chunk(&column_id).is_none() {
         let missing = match DefaultExprBinder::try_new(ctx.clone())?
             .get_session_independent_missing_scalar(&schema, field)?
         {
@@ -300,11 +326,7 @@ pub(super) async fn scan(
                 )));
             }
         };
-        let mut raw_bytes = Vec::with_capacity(MAX_KEY);
-        let mut raw_offsets = vec![0u32];
-        encode_into(missing.as_ref(), &mut raw_bytes)?;
-        raw_offsets.push(u32::try_from(raw_bytes.len())?);
-        Keys::pack_flat(block.seq, &raw_bytes, &raw_offsets)?
+        Ok(ColumnBuilder::repeat(&missing.as_ref(), 1, &DataType::from(field.data_type())).build())
     } else {
         let position = schema.index_of(field.name())?;
         let reader = base.create_block_reader(
@@ -327,17 +349,8 @@ pub(super) async fn scan(
             rows: data.num_rows(),
             bytes: data.memory_size(),
         });
-        let col = data.get_by_offset(0).to_column();
-        let mut raw_bytes = Vec::with_capacity(data.memory_size().min(64 << 20));
-        let mut raw_offsets = Vec::with_capacity(col.len() + 1);
-        raw_offsets.push(0);
-        for value in col.iter() {
-            encode_into(value, &mut raw_bytes)?;
-            raw_offsets.push(u32::try_from(raw_bytes.len())?);
-        }
-        Keys::pack_flat(block.seq, &raw_bytes, &raw_offsets)?
-    };
-    Ok(packed)
+        Ok(data.get_by_offset(0).to_column())
+    }
 }
 
 pub(super) async fn flush(
@@ -347,32 +360,26 @@ pub(super) async fn flush(
     write: IndexWrite,
     result: &mut IndexTaskResult,
 ) -> Result<()> {
-    write_sst(builder, table, write, &mut result.files, || {
-        check_index_worker(ctx)
-    })
-    .await
+    if !builder.is_empty() {
+        let (file, data) = encode_sst(builder, table, write, || check_index_worker(ctx))?;
+        check_index_worker(ctx)?;
+        table.get_operator().write(&file.location.0, data).await?;
+        result.files.push(file);
+    }
+    Ok(())
 }
 
-pub(super) async fn write_sst(
+pub(super) fn encode_sst(
     builder: &mut Builder,
     table: &FuseTable,
     write: IndexWrite,
-    files: &mut Vec<SstMeta>,
     check: impl Fn() -> Result<()> + Sync,
-) -> Result<()> {
-    if builder.is_empty() {
-        return Ok(());
-    }
+) -> Result<(SstMeta, Vec<u8>)> {
     check()?;
     let location = table
         .meta_location_generator()
         .gen_secondary_index_location(write, IndexObject::Posting);
-    let (file, data) = std::mem::take(builder).finish(location, &check)?;
-    // Encoding can outlive the request. Check again before issuing the PUT.
-    check()?;
-    table.get_operator().write(&file.location.0, data).await?;
-    files.push(file);
-    Ok(())
+    std::mem::take(builder).finish(location, check)
 }
 
 pub(super) fn partitions(mut samples: Vec<Key>, parts: usize) -> Vec<(Key, Key)> {

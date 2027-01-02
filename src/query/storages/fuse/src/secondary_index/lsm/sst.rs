@@ -322,10 +322,9 @@ impl Builder {
     pub(super) fn finish_posting(&mut self, key: &[u8]) -> Result<()> {
         let start = self.ends.last().map_or(0, |e| e.1 as usize);
         u32::try_from(self.postings.len())?;
-        let seqs = &mut self.postings[start..];
-        seqs.sort_unstable();
-        if seqs.is_empty() || seqs.windows(2).any(|w| w[0] == w[1]) {
-            return Err(invalid("empty or duplicate posting in bulk load"));
+        let seqs = &self.postings[start..];
+        if seqs.is_empty() || seqs.windows(2).any(|w| w[0] >= w[1]) {
+            return Err(invalid("empty or unordered posting in bulk load"));
         }
         self.associated.insert_slice(seqs);
         self.end_key(key, false);
@@ -1383,8 +1382,8 @@ mod tests {
         left.push(&key("a"), &[1, 3], false);
         left.push(&key("b"), &[2], false);
         let mut right = Builder::default();
-        right.push_seq(4);
         right.push_seq(2);
+        right.push_seq(4);
         right.finish_posting(&key("c"))?;
         right.push(&key("d"), &[5], false);
         left.append_sorted(right);

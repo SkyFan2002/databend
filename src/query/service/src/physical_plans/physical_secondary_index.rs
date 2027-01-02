@@ -24,12 +24,9 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_expression::DataSchemaRef;
-use databend_common_expression::SortColumnDescription;
 use databend_common_pipeline::core::ProcessorPtr;
 use databend_common_pipeline::sinks::Sink;
 use databend_common_pipeline::sinks::Sinker;
-use databend_common_pipeline_transforms::AccumulatingTransform;
-use databend_common_pipeline_transforms::TransformPipelineHelper;
 use databend_common_sql::executor::physical_plans::FragmentKind;
 use databend_common_storages_fuse::secondary_index::bulk;
 use databend_common_storages_fuse::secondary_index::bulk::BulkLayout;
@@ -44,7 +41,6 @@ use crate::physical_plans::IPhysicalPlan;
 use crate::physical_plans::PhysicalPlan;
 use crate::physical_plans::PhysicalPlanMeta;
 use crate::pipelines::PipelineBuilder;
-use crate::pipelines::builders::SortPipelineBuilder;
 use crate::schedulers::build_query_pipeline_without_render_result_set;
 use crate::servers::flight::v1::exchange::DataExchange;
 use crate::servers::flight::v1::exchange::ExchangeInjector;
@@ -55,9 +51,7 @@ use crate::sessions::TableContextCluster;
 use crate::spillers::SortSpillerImpl;
 
 pub(crate) async fn bulk_load(ctx: &Arc<QueryContext>, load: BulkLoad) -> Result<BulkOutput> {
-    let plan = load
-        .plan(ctx.clone(), &SortSpillerImpl::new(ctx.clone())?)
-        .await?;
+    let plan = load.plan(ctx.clone()).await?;
     let layout = plan.layout.clone();
     let mut input = PhysicalPlan::new(SecondaryIndexScan {
         meta: PhysicalPlanMeta::new("SecondaryIndexScan"),
@@ -192,14 +186,13 @@ struct PostingScatter {
 
 impl PostingScatter {
     fn routes(&self, data: &DataBlock) -> Result<Vec<u64>> {
-        let keys = bulk::binary(data, 0)?;
-        // The combiner emits distinct keys in order. Route whole contiguous
-        // intervals, rotating channels between batches rather than rows.
+        let fragments = bulk::binary(data, 0)?;
         let batch = self.next.fetch_add(1, Ordering::Relaxed);
-        let mut routes = Vec::with_capacity(keys.len());
-        for (partition, end) in self.layout.ranges(&keys, self.local) {
-            let (start, len) = self.channels[partition];
-            routes.resize(end, (start + batch % len) as u64);
+        let mut routes = Vec::with_capacity(fragments.len());
+        for fragment in fragments.iter() {
+            let worker = self.layout.destination(fragment, self.local)?;
+            let (start, len) = self.channels[worker];
+            routes.push((start + batch % len) as u64);
         }
         Ok(routes)
     }
@@ -216,31 +209,6 @@ impl FlightScatter for PostingScatter {
 
     fn scatter_indices(&self, block: &DataBlock) -> Result<Option<Vec<u64>>> {
         self.routes(block).map(Some)
-    }
-}
-
-/// Flight can coalesce several sorted fragments. Find their natural
-/// boundaries in one pass instead of sorting or gathering the rows again.
-struct PostingRuns;
-
-impl AccumulatingTransform for PostingRuns {
-    const NAME: &'static str = "SecondaryIndexPostingRuns";
-
-    fn transform(&mut self, block: DataBlock) -> Result<Vec<DataBlock>> {
-        let keys = bulk::binary(&block, 0)?;
-        let mut runs = Vec::new();
-        let mut start = 0;
-        for i in 1..keys.len() {
-            if keys.value(i) < keys.value(i - 1) {
-                runs.push(block.slice(start..i));
-                start = i;
-            }
-        }
-        if start == 0 {
-            return Ok(vec![block]);
-        }
-        runs.push(block.slice(start..keys.len()));
-        Ok(runs)
     }
 }
 
@@ -287,22 +255,7 @@ impl IPhysicalPlan for SecondaryIndexWrite {
         let ctx = builder.ctx.clone();
         let table = ctx.build_table_by_table_info(&self.layout.table, None)?;
         let pipeline = &mut builder.main_pipeline;
-        if self.layout.shuffle {
-            pipeline.add_accumulating_transformer(|| PostingRuns);
-        }
-        SortPipelineBuilder::create(
-            ctx.clone(),
-            bulk::posting_schema(),
-            Arc::new([SortColumnDescription {
-                offset: 0,
-                asc: true,
-                nulls_first: true,
-            }]),
-            None,
-            false,
-        )?
-        .with_block_size_hit(65536)
-        .build_merge_sort_pipeline(pipeline, false, false)?;
-        self.layout.build_writer(ctx, table, pipeline)
+        let spiller = SortSpillerImpl::new(ctx.clone())?;
+        self.layout.build_writer(ctx, table, spiller, pipeline)
     }
 }

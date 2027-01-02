@@ -20,83 +20,39 @@ use databend_common_base::base::Progress;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::Result;
+use databend_common_expression::BlockMetaInfo;
+use databend_common_expression::BlockMetaInfoDowncast;
 use databend_common_expression::Column;
 use databend_common_expression::DataBlock;
+use databend_common_expression::local_block_meta_serde;
+use databend_common_expression::types::NumberColumn;
 use databend_common_expression::types::binary::BinaryColumnBuilder;
 use databend_common_pipeline::core::Pipeline;
 use databend_common_pipeline::sources::AsyncSource;
 use databend_common_pipeline::sources::AsyncSourcer;
+use databend_common_pipeline_transforms::AccumulatingTransform;
+use databend_common_pipeline_transforms::TransformPipelineHelper;
 use parking_lot::Mutex;
 
 use super::super::build::IndexBlock;
 use super::super::build::Keys;
-use super::super::build::merge_range;
-use super::super::build::scan;
-use super::super::codec::varint;
+use super::super::build::read_column;
 use super::super::invalid;
+use super::BulkLayout;
 use super::BulkPlan;
-use super::plan::Replay;
 use crate::FuseTable;
 use crate::operations::current_node_memory_budget;
 use crate::secondary_index::check_index_aborting;
 use crate::secondary_index::run_index_task;
 
-/// Empty keys are reserved for block completion records. Even NULL has a
-/// nonempty encoding. Keep these records in-band through spill and shuffle.
-pub(super) fn pack(ctx: &dyn TableContext, mut columns: Vec<Keys>) -> Result<DataBlock> {
-    if columns.len() == 1 {
-        // Large blocks and replay samples are already a complete sorted run.
-        let col = columns.pop().unwrap();
-        let n = col.offsets.len() - 1;
-        let offsets = std::iter::once(0)
-            .chain(col.offsets.into_iter().map(u64::from))
-            .collect();
-        let keys = BinaryColumnBuilder::from_data(col.bytes, offsets);
-        let mut values = BinaryColumnBuilder::with_capacity(n + 1, (n + 1) * 2);
-        varint(col.seq, &mut values.data);
-        let width = values.data.len();
-        varint(n as u64, &mut values.data);
-        values.commit_row();
-        for _ in 0..n {
-            values.data.extend_from_within(..width);
-            values.commit_row();
-        }
-        return Ok(DataBlock::new_from_columns(vec![
-            Column::Binary(keys.build()),
-            Column::Binary(values.build()),
-        ]));
-    }
-    let rows: usize = columns.iter().map(|c| c.offsets.len()).sum();
-    let mut keys =
-        BinaryColumnBuilder::with_capacity(rows, columns.iter().map(|c| c.bytes.len()).sum());
-    let mut values = BinaryColumnBuilder::with_capacity(rows, rows * 2);
-    for col in &columns {
-        keys.commit_row();
-        varint(col.seq, &mut values.data);
-        varint((col.offsets.len() - 1) as u64, &mut values.data);
-        values.commit_row();
-    }
-    merge_range(
-        || check_index_aborting(ctx),
-        &columns,
-        &[],
-        &[2],
-        |key, seqs| {
-            keys.put_slice(key);
-            keys.commit_row();
-            let mut prev = 0;
-            for &seq in seqs {
-                varint(seq - prev, &mut values.data);
-                prev = seq;
-            }
-            values.commit_row();
-        },
-    )?;
-    Ok(DataBlock::new_from_columns(vec![
-        Column::Binary(keys.build()),
-        Column::Binary(values.build()),
-    ]))
+#[derive(Debug)]
+enum Input {
+    Sample(Keys),
+    Column(u64, Column, bool),
 }
+local_block_meta_serde!(Input);
+#[typetag::serde(name = "secondary_index_column")]
+impl BlockMetaInfo for Input {}
 
 struct Scan {
     ctx: Arc<dyn TableContext>,
@@ -104,9 +60,7 @@ struct Scan {
     column: u32,
     blocks: Arc<Vec<IndexBlock>>,
     next: Arc<AtomicUsize>,
-    replay: Arc<Mutex<Vec<Replay>>>,
-    pending: Option<DataBlock>,
-    rows: usize,
+    replay: Arc<Mutex<Vec<Keys>>>,
 }
 
 impl BulkPlan {
@@ -121,13 +75,12 @@ impl BulkPlan {
             .get(&ctx.get_cluster().local_id)
             .ok_or_else(|| invalid("missing bulk load shard"))?;
         let budget = current_node_memory_budget(&ctx, 60, 1)?;
-        let rows = (ctx.get_settings().get_max_block_size()? as usize).clamp(1, 65536);
         let max_rows = blocks
             .iter()
             .map(|b| b.meta.row_count as usize)
             .max()
             .unwrap_or_default()
-            .max(rows);
+            .max(1);
         let threads = (ctx.get_settings().get_max_threads()? as usize)
             .saturating_mul(2)
             .min(64)
@@ -135,7 +88,6 @@ impl BulkPlan {
             .min(budget / max_rows.saturating_mul(192))
             .max(1);
         let next = Arc::new(AtomicUsize::new(0));
-        // scan() accounts the base column. Do not count exchange rows twice.
         let progress = Arc::new(Progress::create());
         pipeline.add_source(
             |out| {
@@ -146,63 +98,239 @@ impl BulkPlan {
                     blocks: blocks.clone(),
                     next: next.clone(),
                     replay: self.replay.clone(),
-                    pending: None,
-                    rows,
                 })
             },
             threads,
-        )
+        )?;
+        let fences = self
+            .layout
+            .uint64
+            .then(|| {
+                self.layout
+                    .cuts
+                    .iter()
+                    .map(|key| integer(key))
+                    .collect::<Option<Vec<_>>>()
+            })
+            .flatten();
+        pipeline.add_accumulating_transformer(|| Partition {
+            layout: self.layout.clone(),
+            fences: fences.clone(),
+        });
+        Ok(())
     }
 }
 
 #[async_trait::async_trait]
 impl AsyncSource for Scan {
     const NAME: &'static str = "SecondaryIndexScan";
+    // The local hand-off carries a decoded column or a sample in block metadata.
+    const SKIP_EMPTY_DATA_BLOCK: bool = false;
 
     async fn generate(&mut self) -> Result<Option<DataBlock>> {
-        let data = if let Some(data) = self.pending.take() {
-            data
+        let sample = self.replay.lock().pop();
+        let input = if let Some(keys) = sample {
+            Input::Sample(keys)
         } else {
-            let replay = self.replay.lock().pop();
-            match replay {
-                Some(Replay::Memory(data)) => data,
-                Some(Replay::Spill(read)) => run_index_task(async move { read() }).await?,
-                None => {
-                    let blocks = self.blocks.clone();
-                    let next = self.next.clone();
-                    let ctx = self.ctx.clone();
-                    let table = self.table.clone();
-                    let column = self.column;
-                    let rows = self.rows;
-                    let batch = run_index_task(async move {
-                        let base = FuseTable::try_from_table(table.as_ref())?;
-                        let mut keys = Vec::new();
-                        let mut count = 0;
-                        while count < rows && keys.len() < 16 {
-                            let i = next.fetch_add(1, Ordering::Relaxed);
-                            let Some(block) = blocks.get(i) else { break };
-                            check_index_aborting(ctx.as_ref())?;
-                            let col = scan(ctx.clone(), base, column, block.clone()).await?;
-                            count += col.offsets.len();
-                            keys.push(col);
-                        }
-                        if keys.is_empty() {
-                            Ok(None)
-                        } else {
-                            pack(ctx.as_ref(), keys).map(Some)
-                        }
-                    })
-                    .await?;
-                    let Some(batch) = batch else { return Ok(None) };
-                    batch
+            let i = self.next.fetch_add(1, Ordering::Relaxed);
+            let Some(block) = self.blocks.get(i).cloned() else {
+                return Ok(None);
+            };
+            let ctx = self.ctx.clone();
+            let table = self.table.clone();
+            let column = self.column;
+            run_index_task(async move {
+                check_index_aborting(ctx.as_ref())?;
+                let base = FuseTable::try_from_table(table.as_ref())?;
+                // NDV is only a cost hint. The range sort always removes
+                // duplicate (key, block) pairs even if this estimate is wrong.
+                let high_ndv = block
+                    .meta
+                    .col_stats
+                    .get(&column)
+                    .and_then(|s| s.distinct_of_values)
+                    .is_some_and(|n| n >= block.meta.row_count - block.meta.row_count / 8);
+                Ok(Input::Column(
+                    block.seq,
+                    read_column(ctx, base, column, block).await?,
+                    high_ndv,
+                ))
+            })
+            .await?
+        };
+        Ok(Some(DataBlock::empty_with_meta(Box::new(input))))
+    }
+}
+
+// Each row carries one (range, block sequence, count) header followed by
+// the keys. A reserved range number carries the independent input count.
+const COMPLETION: u32 = u32::MAX;
+pub(super) fn range_id(frame: &[u8]) -> Result<Option<usize>> {
+    let id = u32::from_le_bytes(
+        frame
+            .get(..4)
+            .ok_or_else(|| invalid("short fragment"))?
+            .try_into()
+            .unwrap(),
+    );
+    Ok((id != COMPLETION).then_some(id as usize))
+}
+
+fn key_offset(value: u64, base: u64) -> Result<[u8; 4]> {
+    let delta = value
+        .checked_sub(base)
+        .ok_or_else(|| invalid("key below compact range"))?;
+    Ok(u32::try_from(delta)?.to_be_bytes())
+}
+
+fn header(out: &mut BinaryColumnBuilder, id: u32, seq: u64, count: usize) -> Result<()> {
+    out.data.extend(id.to_le_bytes());
+    out.data.extend(seq.to_le_bytes());
+    out.data.extend(u32::try_from(count)?.to_le_bytes());
+    Ok(())
+}
+
+pub(super) fn integer(key: &[u8]) -> Option<u64> {
+    Some(u64::from_be_bytes(key.strip_prefix(&[1])?.try_into().ok()?))
+}
+
+impl BulkLayout {
+    // Two finite fences prove that both offsets fit in a single u64 at
+    // restore. NULL and wide domains use canonical keys.
+    pub(super) fn compact_base(&self, range: usize) -> Option<u64> {
+        if !self.uint64 || self.count > 1 << 32 {
+            return None;
+        }
+        let lo = if range == 0 {
+            self.domain?.0
+        } else {
+            integer(&self.cuts[range - 1])?
+        };
+        let hi = if let Some(cut) = self.cuts.get(range) {
+            integer(cut)?.checked_sub(1)?
+        } else {
+            self.domain?.1
+        };
+        (hi.checked_sub(lo)? <= u64::from(u32::MAX)).then_some(lo)
+    }
+}
+
+struct Partition {
+    layout: Arc<BulkLayout>,
+    fences: Option<Vec<u64>>,
+}
+
+impl Partition {
+    fn encoded(&self, keys: Keys, out: &mut BinaryColumnBuilder) -> Result<()> {
+        let n = keys.offsets.len() - 1;
+        let mut start = 0;
+        while start < n {
+            let range = self.layout.range(keys.key(start));
+            let mut end = start + 1;
+            while end < n
+                && self
+                    .layout
+                    .cuts
+                    .get(range)
+                    .is_none_or(|cut| keys.key(end) < cut.as_slice())
+            {
+                end += 1;
+            }
+            header(out, range as u32, keys.seq, end - start)?;
+            if let Some(base) = self.layout.compact_base(range) {
+                for i in start..end {
+                    let value =
+                        integer(keys.key(i)).ok_or_else(|| invalid("invalid UInt64 sample"))?;
+                    out.data.extend(key_offset(value, base)?);
+                }
+            } else {
+                for i in start..end {
+                    let key = keys.key(i);
+                    out.data.push(key.len() as u8);
+                    out.data.extend(key);
                 }
             }
-        };
-        if data.num_rows() > self.rows {
-            self.pending = Some(data.slice(self.rows..data.num_rows()));
-            Ok(Some(data.slice(0..self.rows)))
-        } else {
-            Ok(Some(data))
+            out.commit_row();
+            start = end;
         }
+        header(out, COMPLETION, keys.seq, n)
+    }
+
+    // Count first and scatter into a single flat allocation. A high-NDV
+    // block never needs a local sort or a Vec allocation for each range.
+    fn integers(
+        &self,
+        seq: u64,
+        values: &[u64],
+        fences: &[u64],
+        out: &mut BinaryColumnBuilder,
+    ) -> Result<()> {
+        let mut bins = vec![(0usize, None); fences.len() + 1];
+        let mut routes = Vec::with_capacity(values.len());
+        for &v in values {
+            let i = fences.partition_point(|&cut| cut <= v);
+            bins[i].0 += 1;
+            routes.push(i as u32);
+        }
+        out.data.reserve(values.len() * 4 + bins.len() * 16);
+        for (i, (offset, base)) in bins.iter_mut().enumerate() {
+            let n = *offset;
+            if n == 0 {
+                continue;
+            }
+            header(out, i as u32, seq, n)?;
+            *base = self.layout.compact_base(i);
+            *offset = out.data.len();
+            out.data
+                .resize(*offset + n * if base.is_some() { 4 } else { 10 }, 0);
+            out.commit_row();
+        }
+        for (&v, route) in values.iter().zip(routes) {
+            let (offset, base) = &mut bins[route as usize];
+            if let Some(base) = *base {
+                out.data[*offset..*offset + 4].copy_from_slice(&key_offset(v, base)?);
+                *offset += 4;
+            } else {
+                out.data[*offset..*offset + 2].copy_from_slice(&[9, 1]);
+                out.data[*offset + 2..*offset + 10].copy_from_slice(&v.to_be_bytes());
+                *offset += 10;
+            }
+        }
+        header(out, COMPLETION, seq, values.len())
+    }
+}
+
+impl AccumulatingTransform for Partition {
+    const NAME: &'static str = "SecondaryIndexPartition";
+    fn transform(&mut self, mut block: DataBlock) -> Result<Vec<DataBlock>> {
+        let input = block
+            .take_meta()
+            .and_then(Input::downcast_from)
+            .ok_or_else(|| invalid("missing bulk scan input"))?;
+        let mut out = BinaryColumnBuilder::with_capacity(self.layout.cuts.len() + 2, 0);
+        match input {
+            Input::Sample(keys) => self.encoded(keys, &mut out)?,
+            Input::Column(seq, col, high_ndv) => {
+                if let Some(fences) = &self.fences
+                    && !matches!(&col, Column::Nullable(c) if c.validity().null_count() > 0)
+                    && let Column::Number(NumberColumn::UInt64(values)) = col.remove_nullable()
+                {
+                    if high_ndv {
+                        self.integers(seq, &values, fences, &mut out)?;
+                    } else {
+                        let mut values = values.to_vec();
+                        values.sort_unstable();
+                        values.dedup();
+                        self.integers(seq, &values, fences, &mut out)?;
+                    }
+                } else {
+                    self.encoded(Keys::from_column(seq, &col)?, &mut out)?;
+                }
+            }
+        }
+        out.commit_row();
+        Ok(vec![DataBlock::new_from_columns(vec![Column::Binary(
+            out.build(),
+        )])])
     }
 }

@@ -15,6 +15,7 @@
 //! One ordered posting run for an entire snapshot. Scan batches only bound
 //! memory. They never determine file boundaries or the number of runs.
 
+mod bucket;
 mod plan;
 mod scan;
 mod writer;
@@ -79,6 +80,10 @@ pub struct BulkLayout {
     column_id: u32,
     pub nodes: Vec<String>,
     cuts: Vec<Key>,
+    uint64: bool,
+    domain: Option<(u64, u64)>,
+    // Exact fragment counts are known for disjoint block intervals.
+    direct: Vec<usize>,
     first: u64,
     count: u64,
     pub shuffle: bool,
@@ -90,15 +95,13 @@ struct Report {
     partition: usize,
     scanned: RoaringTreemap,
     postings: u64,
+    duplicates: u64,
     scan_ms: u64,
     files: Vec<SstMeta>,
 }
 
 pub fn posting_schema() -> DataSchemaRef {
-    DataSchemaRefExt::create(vec![
-        DataField::new("key", DataType::Binary),
-        DataField::new("postings", DataType::Binary),
-    ])
+    DataSchemaRefExt::create(vec![DataField::new("fragment", DataType::Binary)])
 }
 
 pub fn report_schema() -> DataSchemaRef {
@@ -113,36 +116,26 @@ pub fn binary(block: &DataBlock, offset: usize) -> Result<BinaryColumn> {
 }
 
 impl BulkLayout {
-    fn owner(&self, key: &[u8]) -> usize {
+    fn range(&self, key: &[u8]) -> usize {
         self.cuts.partition_point(|cut| cut.as_slice() <= key)
     }
 
-    /// (owner, exclusive row end) for each nonempty interval in a sorted
-    /// scan batch. Completion records have no key and stay on the sender.
-    pub fn ranges(&self, keys: &BinaryColumn, local: usize) -> Vec<(usize, usize)> {
-        let mut ranges = Vec::new();
-        let mut start = keys.iter().take_while(|k| k.is_empty()).count();
-        if start != 0 {
-            ranges.push((local, start));
-        }
-        while start < keys.len() {
-            let owner = self.owner(keys.value(start));
-            let mut end = keys.len();
-            if let Some(cut) = self.cuts.get(owner) {
-                let mut lo = start + 1;
-                while lo < end {
-                    let mid = (lo + end) / 2;
-                    if keys.value(mid) < cut.as_slice() {
-                        lo = mid + 1;
-                    } else {
-                        end = mid;
-                    }
-                }
-            }
-            ranges.push((owner, end));
-            start = end;
-        }
-        ranges
+    fn worker(&self, range: usize) -> usize {
+        range % self.nodes.len()
+    }
+
+    fn owner(&self, key: &[u8]) -> usize {
+        self.worker(self.range(key))
+    }
+
+    // A block completion is local to the scanning worker. Each other
+    // Flight row is a whole block's contribution to one logical range.
+    pub fn destination(&self, fragment: &[u8], local: usize) -> Result<usize> {
+        Ok(match scan::range_id(fragment)? {
+            None => local,
+            Some(i) if i <= self.cuts.len() => self.worker(i),
+            Some(_) => return Err(invalid("unknown bulk load range")),
+        })
     }
 
     pub fn partition(&self, node: &str) -> Result<usize> {
@@ -152,7 +145,7 @@ impl BulkLayout {
             .ok_or_else(|| invalid("unknown bulk load worker"))
     }
 
-    /// Empty ranges also owe a completion record. A sorted list of file
+    /// Workers with no files also owe a completion record. A sorted list of file
     /// fences alone cannot distinguish a missing input from a real gap.
     pub fn finish(&self, blocks: Vec<DataBlock>) -> Result<BulkOutput> {
         let mut reports = Vec::new();
@@ -169,6 +162,7 @@ impl BulkLayout {
         let mut scanned = RoaringTreemap::new();
         let mut files = Vec::new();
         let mut postings = 0u64;
+        let mut duplicates = 0u128;
         let mut scan_ms = 0;
         for report in reports {
             let i = report.partition;
@@ -185,12 +179,13 @@ impl BulkLayout {
             postings = postings
                 .checked_add(report.postings)
                 .ok_or_else(|| invalid("posting count overflow"))?;
+            duplicates += u128::from(report.duplicates);
             scan_ms = scan_ms.max(report.scan_ms);
             for file in report.files {
                 if file.min_key.is_empty()
                     || file.min_key > file.max_key
                     || self.owner(&file.min_key) != i
-                    || self.owner(&file.max_key) != i
+                    || self.range(&file.max_key) != self.range(&file.min_key)
                     || file.min_block_seq < self.first
                     || file.max_block_seq >= self.first + self.count
                 {
@@ -204,10 +199,12 @@ impl BulkLayout {
             || scanned.min() != Some(self.first)
             || scanned.max() != Some(self.first + self.count - 1)
             || postings == 0
-            || files
-                .iter()
-                .map(|f| u128::from(f.num_postings))
-                .sum::<u128>()
+            || files.is_empty()
+            || duplicates
+                + files
+                    .iter()
+                    .map(|f| u128::from(f.num_postings))
+                    .sum::<u128>()
                 != u128::from(postings)
         {
             return Err(invalid("incomplete bulk load"));
@@ -221,7 +218,6 @@ impl BulkLayout {
 
 #[cfg(test)]
 mod tests {
-    use databend_common_expression::types::binary::BinaryColumnBuilder;
 
     use super::*;
 
@@ -236,24 +232,17 @@ mod tests {
             },
             column_id: 0,
             nodes: vec!["a".into(), "b".into(), "c".into()],
-            cuts: vec![vec![1, 7], vec![1, 9]],
+            cuts: vec![vec![1, 7], vec![1, 9], vec![1, 11]],
+            uint64: false,
+            domain: None,
+            direct: vec![],
             first: 1 << 35,
             count: 513,
             shuffle: true,
         };
-        // Completion stays local. NULL is a real key, and all keys equal
-        // to a cut must go to the range starting at that cut.
-        let mut keys = BinaryColumnBuilder::with_capacity(6, 9);
-        for key in [&[][..], &[0], &[1, 6], &[1, 7], &[1, 7], &[1, 9]] {
-            keys.put_slice(key);
-            keys.commit_row();
-        }
-        assert_eq!(layout.ranges(&keys.build(), 1), [
-            (1, 1),
-            (0, 3),
-            (1, 5),
-            (2, 6)
-        ]);
+        assert_eq!(layout.range(&[0]), 0);
+        assert_eq!(layout.range(&[1, 7]), 1);
+        assert_eq!(layout.range(&[1, 9]), 2);
         let reports = || {
             let mut input = RoaringTreemap::new();
             input.insert_range(layout.first..layout.first + layout.count);
@@ -294,7 +283,7 @@ mod tests {
         parts[0].scanned.remove(layout.first + 10);
         assert!(layout.validate(parts).is_err());
         let mut parts = reports();
-        parts[0].files[0].max_key = vec![1, 7]; // Crosses the half-open bound
+        parts[0].files[0].max_key = vec![1, 11]; // Same owner, different range
         assert!(layout.validate(parts).is_err());
         let mut parts = reports();
         parts[1].files[0].num_postings += 1;

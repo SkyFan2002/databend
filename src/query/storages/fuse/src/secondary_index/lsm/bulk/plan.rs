@@ -17,9 +17,8 @@ use std::sync::Arc;
 
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::Result;
-use databend_common_expression::DataBlock;
-use databend_common_pipeline_transforms::traits::SortSpiller;
-use databend_common_pipeline_transforms::traits::SpillReader;
+use databend_common_expression::TableDataType;
+use databend_common_expression::types::NumberDataType;
 use futures::StreamExt;
 use futures::TryStreamExt;
 use parking_lot::Mutex;
@@ -37,10 +36,11 @@ use super::super::codec::Key;
 use super::super::codec::MAX_KEY;
 use super::super::codec::encode;
 use super::super::codec::widen;
+use super::super::invalid;
 use super::super::sst::SST_BYTES;
 use super::BulkLayout;
 use super::BulkLoad;
-use super::scan::pack;
+use super::scan::integer;
 use crate::FuseTable;
 use crate::operations::current_node_memory_budget;
 use crate::secondary_index::check_index_aborting;
@@ -49,11 +49,6 @@ use crate::secondary_index::run_index_task;
 const SAMPLE_BLOCKS: usize = 192;
 const SAMPLE_KEYS: usize = 65_536;
 
-pub(super) enum Replay {
-    Memory(DataBlock),
-    Spill(Box<dyn FnOnce() -> Result<DataBlock> + Send>),
-}
-
 #[derive(Clone, Serialize, Deserialize)]
 pub struct BulkPlan {
     pub layout: Arc<BulkLayout>,
@@ -61,7 +56,7 @@ pub struct BulkPlan {
     // Only the coordinator scans the sample. Its local fragment is built
     // in-process, so no retained posting payload goes into a Flight plan.
     #[serde(skip)]
-    pub(super) replay: Arc<Mutex<Vec<Replay>>>,
+    pub(super) replay: Arc<Mutex<Vec<Keys>>>,
 }
 
 impl std::fmt::Debug for BulkPlan {
@@ -184,11 +179,7 @@ fn sample_keys(keys: &Keys, limit: usize, stratum: usize, samples: &mut Vec<(Key
 }
 
 impl BulkLoad {
-    pub async fn plan(
-        mut self,
-        ctx: Arc<dyn TableContext>,
-        spiller: &impl SortSpiller,
-    ) -> Result<BulkPlan> {
+    pub async fn plan(mut self, ctx: Arc<dyn TableContext>) -> Result<BulkPlan> {
         let cluster = ctx.get_cluster();
         let column = self.column_id;
         let count = self.blocks.len() as u64;
@@ -196,14 +187,56 @@ impl BulkLoad {
         let budget = current_node_memory_budget(&ctx, 60, 1)?;
         let input: u64 = self.blocks.iter().map(|b| bytes(b, column)).sum();
         let rows: u64 = self.blocks.iter().map(|b| b.meta.row_count).sum();
-        let estimated = input.max(rows.saturating_mul(16));
-        let parts = (estimated.div_ceil(SST_BYTES as u64) as usize)
-            .max((estimated as usize).div_ceil((budget / 2).max(1)))
-            .min(cluster.nodes.len())
-            .min(self.blocks.len())
-            .max(1);
+        let uint64 = matches!(
+            self.table
+                .schema()
+                .field_of_column_id(column)?
+                .data_type()
+                .remove_nullable(),
+            TableDataType::Number(NumberDataType::UInt64)
+        );
+        // Finite external bounds also let the first and last ranges
+        // use offsets. A missing column, NULL or unknown bound opts out.
+        let domain = if uint64 {
+            self.blocks
+                .iter()
+                .try_fold((u64::MAX, 0), |(min, max), block| {
+                    let (lo, hi) = bounds(block, column)?;
+                    Some((min.min(integer(&lo)?), max.max(integer(&hi)?)))
+                })
+        } else {
+            None
+        };
+        let postings: u64 = self
+            .blocks
+            .iter()
+            .map(|b| {
+                let n = b.meta.row_count;
+                b.meta
+                    .col_stats
+                    .get(&column)
+                    .and_then(|s| {
+                        s.distinct_of_values.map(|d| {
+                            d.saturating_add(u64::from(s.null_count > 0))
+                                .clamp(1, n.max(1))
+                        })
+                    })
+                    .unwrap_or(n)
+            })
+            .sum();
+        // Plan independent ranges even on a single node. Reserve room for
+        // sorting, SST construction and concurrent uploads on each worker.
+        let threads = ctx.get_settings().get_max_threads()? as usize;
+        let target = (budget / threads.clamp(1, 8) / 4).clamp(1, 512 << 20);
+        let estimated = input.max(postings.saturating_mul(if uint64 { 12 } else { 32 }));
+        let parts = (estimated.div_ceil(target as u64) as usize)
+            .max(
+                (estimated.div_ceil(SST_BYTES as u64) as usize)
+                    .min(cluster.nodes.len().max(1) * threads),
+            )
+            .clamp(1, SAMPLE_KEYS / 4);
         let mut nodes = vec![cluster.local_id.clone()];
-        if parts > 1 {
+        if parts > 1 && self.blocks.len() > 1 {
             nodes.extend(
                 cluster
                     .nodes
@@ -218,40 +251,59 @@ impl BulkLoad {
         } else if let Some(cuts) = clustered(&self.blocks, column, parts) {
             (cuts, false)
         } else {
-            let samples = self.sample(&ctx, spiller, budget, &mut replay).await?;
-            (weighted_cuts(samples, parts), true)
+            let samples = self.sample(&ctx, budget, &mut replay).await?;
+            (weighted_cuts(samples, parts), nodes.len() > 1)
         };
-        let layout = BulkLayout {
+        let mut layout = BulkLayout {
+            direct: vec![],
+            domain,
             attempt: Uuid::new_v4(),
             table: self.table.get_table_info().clone(),
             write: self.write,
             column_id: column,
             nodes,
+            uint64,
             cuts,
             first,
             count,
             shuffle,
         };
         let mut shards = vec![Vec::new(); layout.nodes.len()];
-        // The coordinator has already read the sample. Prefer local writes
-        // without pinning a whole hot range's scan to one worker.
-        let mut loads = vec![0; shards.len()];
-        loads[0] = rows - self.blocks.iter().map(|b| b.meta.row_count).sum::<u64>();
-        let target = rows.div_ceil(shards.len() as u64);
-        for block in self.blocks {
-            let direct = if parts == 1 {
-                Some(0)
-            } else {
-                bounds(&block, column).and_then(|(lo, hi)| {
-                    let owner = layout.owner(&lo);
-                    (layout.owner(&hi) == owner).then_some(owner)
-                })
-            };
-            let worker = direct
-                .filter(|&i| !shuffle || loads[i] < target)
-                .unwrap_or_else(|| loads.iter().enumerate().min_by_key(|(_, n)| *n).unwrap().0);
-            loads[worker] += block.meta.row_count;
-            shards[worker].push(block);
+        if replay.is_empty() {
+            // Scan disjoint ranges in batches. The last contributing block
+            // releases its range to the writers while the next is read.
+            let mut groups = vec![Vec::new(); layout.cuts.len() + 1];
+            for block in self.blocks {
+                let i = if layout.cuts.is_empty() {
+                    0
+                } else {
+                    let (lo, _) = bounds(&block, column)
+                        .ok_or_else(|| invalid("missing clustered bounds"))?;
+                    layout.range(&lo)
+                };
+                groups[i].push(block);
+            }
+            for (i, blocks) in groups.into_iter().enumerate() {
+                layout.direct.push(blocks.len());
+                shards[layout.worker(i)].extend(blocks);
+            }
+        } else {
+            // The coordinator has already read the sample. Prefer local
+            // writes without pinning a hot range's scan to one worker.
+            let mut loads = vec![0; shards.len()];
+            loads[0] = rows - self.blocks.iter().map(|b| b.meta.row_count).sum::<u64>();
+            let target = rows.div_ceil(shards.len() as u64);
+            for block in self.blocks {
+                let direct = bounds(&block, column).and_then(|(lo, hi)| {
+                    let range = layout.range(&lo);
+                    (layout.range(&hi) == range).then(|| layout.worker(range))
+                });
+                let worker = direct
+                    .filter(|&i| loads[i] < target)
+                    .unwrap_or_else(|| loads.iter().enumerate().min_by_key(|(_, n)| *n).unwrap().0);
+                loads[worker] += block.meta.row_count;
+                shards[worker].push(block);
+            }
         }
         log::info!(
             "SECONDARY bulk load: {count} blocks, {} ranges, {} sampled blocks, shuffle={shuffle}",
@@ -274,9 +326,8 @@ impl BulkLoad {
     async fn sample(
         &mut self,
         ctx: &Arc<dyn TableContext>,
-        spiller: &impl SortSpiller,
         budget: usize,
-        replay: &mut Vec<Replay>,
+        replay: &mut Vec<Keys>,
     ) -> Result<Vec<(Key, u64)>> {
         let column = self.column_id;
         let mut candidates = self
@@ -286,11 +337,23 @@ impl BulkLoad {
             .collect::<Vec<_>>();
         candidates.sort_unstable_by_key(|b| bytes(b, column));
         let n = candidates.len();
+        if n == 0 {
+            return Err(invalid("empty bulk load sample"));
+        }
         // Sample across the size distribution. Keep the coordinator's share
         // below one ordinary scan shard even on a very wide cluster.
+        // Bound replay by the worst-case size of the encoded column. These
+        // sorted samples are consumed once by the local scan after planning.
+        let largest = candidates
+            .iter()
+            .map(|b| b.meta.row_count as usize)
+            .max()
+            .unwrap_or(1);
+        let replay_limit = (budget / 8).min(512 << 20);
         let take = n
             .div_ceil(ctx.get_cluster().nodes.len().max(8))
-            .min(SAMPLE_BLOCKS);
+            .min(SAMPLE_BLOCKS)
+            .min((replay_limit / largest.saturating_mul(MAX_KEY + 4)).max(1));
         let mut rng = SmallRng::from_entropy();
         let mut chosen = HashMap::new();
         for i in 0..take {
@@ -329,27 +392,10 @@ impl BulkLoad {
         let sample_limit =
             (budget / 16 / (MAX_KEY + size_of::<(Key, u64)>())).clamp(take, SAMPLE_KEYS);
         let mut samples = Vec::with_capacity(sample_limit);
-        let mut retained = 0;
         while let Some((keys, stratum)) = scans.try_next().await? {
             check_index_aborting(ctx.as_ref())?;
             sample_keys(&keys, sample_limit / take, stratum, &mut samples);
-            let data = pack(ctx.as_ref(), vec![keys])?;
-            let size = data.memory_size();
-            if ctx.get_enable_sort_spill()
-                && (retained + size > (budget / 8).min(128 << 20)
-                    || spiller.memory_settings().check_spill())
-            {
-                // The spill layout belongs to the writer. Keep it alive and
-                // start the read only when the local scan consumes this sample.
-                let path = spiller.spill(vec![data])?;
-                let spiller = spiller.clone();
-                replay.push(Replay::Spill(Box::new(move || {
-                    spiller.reader(&path)?.read()
-                })));
-            } else {
-                retained += size;
-                replay.push(Replay::Memory(data));
-            }
+            replay.push(keys);
         }
         Ok(samples)
     }
